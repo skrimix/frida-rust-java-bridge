@@ -173,4 +173,4 @@ but your mileage may vary. If you find rough edges, please open an issue, I'll t
 
 Licensed under the [Apache-2.0 license](LICENSE-APACHE) or the [MIT license](LICENSE-MIT), at your option.
 
-Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in PyO3 by you, as defined in the Apache License, shall be dual-licensed as above, without any additional terms or conditions.
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in frida-rust-java-bridge by you, as defined in the Apache License, shall be dual-licensed as above, without any additional terms or conditions.
