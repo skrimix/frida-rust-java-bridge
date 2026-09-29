@@ -7,8 +7,6 @@
 
 A high-level Rust Java bridge designed for Frida agents running inside Android app processes.
 
-> This crate is currently in alpha stage. Exported APIs, module organizations, and names may shift as safe wrappers and ART-specific mechanics are being refined.
-
 ---
 
 ## Adding to your project
