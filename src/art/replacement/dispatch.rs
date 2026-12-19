@@ -14,9 +14,21 @@ use super::super::{
 };
 use crate::error::Result;
 
+/// Leading zeroed bytes placed before the dispatch thunk code inside its `mmap` page.
+///
+/// When `ArtMethod::GetOatQuickMethodHeader` inspects a non-stub quick entrypoint where
+/// `entry_point <= pc`, ART computes `OatQuickMethodHeader::FromEntryPoint(entry_point)` and reads
+/// the 32-bit `OatQuickMethodHeader` at `(entry_point & !1) - 4`. Keeping a 16-byte zeroed prefix
+/// inside the same page preserves 16-byte instruction alignment while ensuring `entry_point - 4`
+/// always reads `0` (`IsOptimized() == false`, `code_size == 0`) instead of crossing into an
+/// unmapped preceding page.
+const DISPATCH_THUNK_HEADER_PADDING: usize = 16;
+
 pub(in crate::art) struct ArtMethodDispatchThunk {
-    pointer: NonNull<c_void>,
-    length: usize,
+    mapping: NonNull<c_void>,
+    code: NonNull<c_void>,
+    mapping_length: usize,
+    code_length: usize,
 }
 
 pub(in crate::art) fn replacement_frame_is_active(
@@ -261,9 +273,14 @@ impl ArtMethodDispatchThunk {
                 "unable to allocate ArtMethod dispatch thunk",
             );
         }
+        unsafe {
+            ptr::write_bytes(pointer.cast::<u8>(), 0, DISPATCH_THUNK_HEADER_PADDING);
+        }
+        let code_pointer = unsafe { pointer.byte_add(DISPATCH_THUNK_HEADER_PADDING) };
+        let code_length = LENGTH - DISPATCH_THUNK_HEADER_PADDING;
 
         if let Err(error) = write_art_method_dispatch_thunk(
-            pointer,
+            code_pointer,
             cloned_method,
             original_dispatch_code,
             quick_code_offset,
@@ -283,42 +300,48 @@ impl ArtMethodDispatchThunk {
             }
         }
 
-        let Some(pointer) = NonNull::new(pointer) else {
+        let (Some(mapping), Some(code)) = (NonNull::new(pointer), NonNull::new(code_pointer))
+        else {
             unsafe { munmap(pointer, LENGTH) };
             return Err(crate::error::Error::NullReturn { operation: "mmap" });
         };
         Ok(Self {
-            pointer,
-            length: LENGTH,
+            mapping,
+            code,
+            mapping_length: LENGTH,
+            code_length,
         })
     }
 
     pub(in crate::art) fn as_ptr(&self) -> *mut c_void {
-        self.pointer.as_ptr()
+        self.code.as_ptr()
     }
 
     pub(in crate::art) fn len(&self) -> usize {
-        self.length
+        self.code_length
     }
 
     #[cfg(test)]
     pub(in crate::art) fn from_pointer_for_tests(pointer: *mut c_void) -> Self {
+        let pointer = NonNull::new(pointer).unwrap_or(NonNull::dangling());
         Self {
-            pointer: NonNull::new(pointer).unwrap_or(NonNull::dangling()),
-            length: 0,
+            mapping: pointer,
+            code: pointer,
+            mapping_length: 0,
+            code_length: 0,
         }
     }
 
     pub(super) fn leak(&mut self) {
-        self.length = 0;
+        self.mapping_length = 0;
     }
 }
 
 impl Drop for ArtMethodDispatchThunk {
     fn drop(&mut self) {
-        if self.length != 0 {
+        if self.mapping_length != 0 {
             unsafe {
-                munmap(self.as_ptr(), self.length);
+                munmap(self.mapping.as_ptr(), self.mapping_length);
             }
         }
     }

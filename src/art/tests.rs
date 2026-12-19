@@ -2468,6 +2468,27 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn dispatch_thunk_reserves_zeroed_oat_quick_method_header_prefix() {
+        let thunk = ArtMethodDispatchThunk::new(
+            0x1000usize as *mut c_void,
+            0x2000usize as *mut c_void,
+            3 * POINTER_SIZE,
+            22 * POINTER_SIZE,
+        )
+        .expect("dispatch thunk should allocate and emit");
+
+        let code = thunk.as_ptr() as usize;
+        assert_eq!(code % 16, 0);
+        assert_eq!(thunk.len(), 4096 - 16);
+
+        let oat_header_word = unsafe { *((code - 4) as *const u32) };
+        assert_eq!(oat_header_word, 0);
+        let first_instruction = unsafe { *(code as *const u32) };
+        assert_ne!(first_instruction, 0);
+    }
+
     #[cfg(not(target_arch = "aarch64"))]
     #[test]
     fn reports_non_arm64_architecture_as_unsupported() {

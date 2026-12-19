@@ -11,7 +11,7 @@ use std::{
 
 use frida_gum::{
     NativePointer,
-    interceptor::{Interceptor, InvocationContext, InvocationListener, Listener},
+    interceptor::{Interceptor, InvocationContext, InvocationListener, Listener, ProbeListener},
 };
 
 use super::super::{features::FEATURE_METHOD_REPLACEMENT, layout::ArtClassLinkerTrampolines};
@@ -42,11 +42,16 @@ struct HookedInterpreterDoCall {
     _handle: ManuallyDrop<Listener>,
 }
 
-struct HookedGcSynchronization {
-    _listener: Box<ArtReplacementSynchronizationListener>,
-    _handle: ManuallyDrop<Listener>,
+enum HookedGcSynchronization {
+    OnEnter {
+        _listener: Box<ArtReplacementEnterSynchronizationListener>,
+        _handle: ManuallyDrop<Listener>,
+    },
+    OnLeave {
+        _listener: Box<ArtReplacementLeaveSynchronizationListener>,
+        _handle: ManuallyDrop<Listener>,
+    },
 }
-
 pub(super) struct HookedQuickEntrypoint {
     _interceptor: Interceptor,
     _listener: Box<ArtMethodTranslationListener>,
@@ -63,9 +68,12 @@ struct ArtMethodTranslationListener {
     source: ArtMethodTranslationSource,
 }
 
-struct ArtReplacementSynchronizationListener {
+struct ArtReplacementEnterSynchronizationListener {
     controller: Arc<ArtReplacementController>,
-    timing: GcSynchronizationTiming,
+}
+
+struct ArtReplacementLeaveSynchronizationListener {
+    controller: Arc<ArtReplacementController>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,8 +106,12 @@ impl ArtReplacementController {
                 controller: self.clone(),
                 source: ArtMethodTranslationSource::QuickEntrypoint,
             });
+            // Use an instruction-level probe (`on_leave == NULL`) so Gum never overwrites `LR`
+            // (`x30`) with an `on_leave` thunk before the ART quick trampoline saves `LR` into the
+            // Java quick frame (`[sp + 0xd8]`), which `StackVisitor::WalkStack` reads as the caller
+            // Java method's PC.
             let handle = interceptor
-                .attach(NativePointer(entrypoint), listener.as_mut())
+                .attach_instruction(NativePointer(entrypoint), listener.as_mut())
                 .map_err(|error| Error::UnsupportedFeature {
                     feature: FEATURE_METHOD_REPLACEMENT,
                     reason: format!("unable to hook ART quick entrypoint: {error:?}"),
@@ -126,7 +138,7 @@ impl ArtReplacementHooks {
                 source: ArtMethodTranslationSource::InterpreterDoCall,
             });
             let handle = interceptor
-                .attach(NativePointer(*address as *mut c_void), listener.as_mut())
+                .attach_instruction(NativePointer(*address as *mut c_void), listener.as_mut())
                 .map_err(|error| Error::UnsupportedFeature {
                     feature: FEATURE_METHOD_REPLACEMENT,
                     reason: format!("unable to hook ART interpreter DoCall: {error:?}"),
@@ -138,23 +150,45 @@ impl ArtReplacementHooks {
         }
 
         for entry in &controller.gc_synchronization_entries {
-            let mut listener = Box::new(ArtReplacementSynchronizationListener {
-                controller: controller.clone(),
-                timing: entry.timing,
-            });
-            let handle = interceptor
-                .attach(
-                    NativePointer(entry.address as *mut c_void),
-                    listener.as_mut(),
-                )
-                .map_err(|error| Error::UnsupportedFeature {
-                    feature: FEATURE_METHOD_REPLACEMENT,
-                    reason: format!("unable to hook ART replacement GC synchronization: {error:?}"),
-                })?;
-            gc_listeners.push(HookedGcSynchronization {
-                _listener: listener,
-                _handle: ManuallyDrop::new(handle),
-            });
+            let target = NativePointer(entry.address as *mut c_void);
+            let hooked = match entry.timing {
+                GcSynchronizationTiming::OnEnter => {
+                    let mut listener = Box::new(ArtReplacementEnterSynchronizationListener {
+                        controller: controller.clone(),
+                    });
+                    let handle = interceptor
+                        .attach_instruction(target, listener.as_mut())
+                        .map_err(|error| Error::UnsupportedFeature {
+                            feature: FEATURE_METHOD_REPLACEMENT,
+                            reason: format!(
+                                "unable to hook ART replacement GC synchronization: {error:?}"
+                            ),
+                        })?;
+                    HookedGcSynchronization::OnEnter {
+                        _listener: listener,
+                        _handle: ManuallyDrop::new(handle),
+                    }
+                }
+                GcSynchronizationTiming::OnLeave => {
+                    let mut listener = Box::new(ArtReplacementLeaveSynchronizationListener {
+                        controller: controller.clone(),
+                    });
+                    let handle =
+                        interceptor
+                            .attach(target, listener.as_mut())
+                            .map_err(|error| Error::UnsupportedFeature {
+                                feature: FEATURE_METHOD_REPLACEMENT,
+                                reason: format!(
+                                    "unable to hook ART replacement GC synchronization: {error:?}"
+                                ),
+                            })?;
+                    HookedGcSynchronization::OnLeave {
+                        _listener: listener,
+                        _handle: ManuallyDrop::new(handle),
+                    }
+                }
+            };
+            gc_listeners.push(hooked);
         }
 
         let get_oat_quick_method_header =
@@ -194,8 +228,8 @@ impl ArtReplacementHooks {
     }
 }
 
-impl InvocationListener for ArtMethodTranslationListener {
-    fn on_enter(&mut self, context: InvocationContext<'_>) {
+impl ProbeListener for ArtMethodTranslationListener {
+    fn on_hit(&mut self, context: InvocationContext<'_>) {
         let method = context.arg(0);
         let thread = self.art_thread(&context);
         let translated = self
@@ -205,8 +239,6 @@ impl InvocationListener for ArtMethodTranslationListener {
             context.set_arg(0, translated);
         }
     }
-
-    fn on_leave(&mut self, _context: InvocationContext<'_>) {}
 }
 
 impl ArtMethodTranslationListener {
@@ -228,17 +260,17 @@ impl ArtMethodTranslationListener {
     }
 }
 
-impl InvocationListener for ArtReplacementSynchronizationListener {
-    fn on_enter(&mut self, _context: InvocationContext<'_>) {
-        if self.timing == GcSynchronizationTiming::OnEnter {
-            self.controller.synchronize_replacement_methods();
-        }
+impl ProbeListener for ArtReplacementEnterSynchronizationListener {
+    fn on_hit(&mut self, _context: InvocationContext<'_>) {
+        self.controller.synchronize_replacement_methods();
     }
+}
+
+impl InvocationListener for ArtReplacementLeaveSynchronizationListener {
+    fn on_enter(&mut self, _context: InvocationContext<'_>) {}
 
     fn on_leave(&mut self, _context: InvocationContext<'_>) {
-        if self.timing == GcSynchronizationTiming::OnLeave {
-            self.controller.synchronize_replacement_methods();
-        }
+        self.controller.synchronize_replacement_methods();
     }
 }
 
