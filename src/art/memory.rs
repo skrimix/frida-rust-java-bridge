@@ -92,21 +92,29 @@ impl MemoryRanges {
     }
 
     pub(super) fn current_for_feature(feature: &'static str) -> Result<Self> {
-        let maps =
-            fs::read_to_string("/proc/self/maps").map_err(|error| Error::UnsupportedFeature {
-                feature,
-                reason: format!("unable to read /proc/self/maps: {error}"),
-            })?;
+        let maps = fs::read("/proc/self/maps").map_err(|error| Error::UnsupportedFeature {
+            feature,
+            reason: format!("unable to read /proc/self/maps: {error}"),
+        })?;
+        Ok(Self::from_maps_bytes(&maps))
+    }
+
+    fn from_maps_bytes(maps: &[u8]) -> Self {
         let mut ranges = Vec::new();
-        for line in maps.lines() {
-            let mut columns = line.split_whitespace();
-            let Some(addresses) = columns.next() else {
+        for line in maps.split(|&byte| byte == b'\n') {
+            let mut columns = line
+                .split(u8::is_ascii_whitespace)
+                .filter(|column| !column.is_empty());
+            let Some(addresses) = columns
+                .next()
+                .and_then(|column| std::str::from_utf8(column).ok())
+            else {
                 continue;
             };
             let Some(perms) = columns.next() else {
                 continue;
             };
-            if !perms.starts_with('r') {
+            if perms.first() != Some(&b'r') {
                 continue;
             }
             let Some((start, end)) = addresses.split_once('-') else {
@@ -121,11 +129,11 @@ impl MemoryRanges {
             ranges.push(MemoryRange {
                 start,
                 end,
-                writable: perms.as_bytes().get(1) == Some(&b'w'),
-                executable: perms.as_bytes().get(2) == Some(&b'x'),
+                writable: perms.get(1) == Some(&b'w'),
+                executable: perms.get(2) == Some(&b'x'),
             });
         }
-        Ok(Self { ranges })
+        Self { ranges }
     }
 
     pub(super) fn contains(&self, address: usize, length: usize) -> bool {
@@ -184,4 +192,26 @@ unsafe extern "C" {
     ) -> *mut c_void;
     pub(super) fn mprotect(address: *mut c_void, length: usize, protection: c_int) -> c_int;
     pub(super) fn munmap(address: *mut c_void, length: usize) -> c_int;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MemoryRanges;
+
+    #[test]
+    fn parses_maps_containing_non_utf8_anon_vma_names() {
+        let maps = b"\
+7138080000-7138e40000 r-xp 00000000 fd:31 49719 /data/app/lib/arm64/libfrda.so\n\
+725be02000-725be03000 ---p 00000000 00:00 0\n\
+725be0b000-725be0f000 rw-p 00000000 00:00 0 [anon:n\x10\x94\t\x01]\n\
+725be54000-725be5b000 r-xp 00012000 fd:0a 2245 /system/lib64/libGLESv2.so\n";
+
+        let ranges = MemoryRanges::from_maps_bytes(maps);
+
+        assert_eq!(ranges.ranges.len(), 3);
+        assert!(ranges.contains_executable(0x7138080000, 0x1000));
+        assert!(!ranges.contains(0x725be02000, 0x1000));
+        assert!(ranges.contains_writable(0x725be0b000, 0x4000));
+        assert!(ranges.contains_executable(0x725be54000, 0x1000));
+    }
 }
